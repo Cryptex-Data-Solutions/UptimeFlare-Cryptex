@@ -29,6 +29,14 @@ export type PageConfigLink = {
   highlight?: boolean
 }
 
+export type ResponseJsonCheck = {
+  field: string // dot-notation path, e.g. "data.status" or "pending_count"
+  type: 'number' | 'date' | 'string' | 'bool'
+  operator: 'eq' | 'neq' | 'gt' | 'lt' | 'gte' | 'lte' | 'null' | 'not_null'
+  degraded?: number | string | boolean // threshold for degraded (warning)
+  failed?: number | string | boolean // threshold for failed (down)
+}
+
 export type MonitorTarget = {
   id: string
   name: string
@@ -49,6 +57,7 @@ export type MonitorTarget = {
   // a "slow" notification is sent. When response time drops back below threshold, a "fast" (recovered)
   // notification is sent. A response time exactly equal to the threshold is NOT considered slow.
   latencyThreshold?: number
+  responseJsonChecks?: ResponseJsonCheck[]
 }
 
 export type WorkerConfig<TEnv = Env> = {
@@ -107,6 +116,16 @@ export type Callbacks<TEnv = Env> = {
     latency: number,
     threshold: number,
     timeSlowStart: number,
+    timeNow: number,
+    checkLocation: string,
+    group: string | undefined
+  ) => Promise<any> | any
+  onJsonCheckDegraded?: (
+    env: TEnv,
+    monitor: MonitorTarget,
+    isDegraded: boolean,
+    failedChecks: string[],
+    timeDegradedStart: number,
     timeNow: number,
     checkLocation: string,
     group: string | undefined
@@ -177,4 +196,8 @@ export type MonitorStateCompacted = {
   // tracks which monitors are currently in "slow" state (latency exceeds threshold)
   // used to trigger slow/fast notifications on threshold crossings
   slowMonitors?: Record<string, number> // monitor id -> timestamp when it became slow (missing entry = not slow)
+
+  // tracks which monitors are currently in "degraded" state (JSON check degraded threshold crossed)
+  // used to trigger degraded/recovered notifications on threshold crossings
+  degradedMonitors?: Record<string, number> // monitor id -> timestamp when it became degraded (missing entry = not degraded)
 }

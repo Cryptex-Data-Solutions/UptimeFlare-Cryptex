@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import { MonitorTarget } from '../../types/config'
 import { workerConfig } from '../../uptime.config'
 import { getStatus, getStatusWithGlobalPing } from './monitor'
-import { formatAndNotify, formatAndNotifyLatency, getMonitorGroup, getWorkerLocation } from './util'
+import { formatAndNotify, formatAndNotifyDegraded, formatAndNotifyLatency, getMonitorGroup, getWorkerLocation } from './util'
 import { CompactedMonitorStateWrapper, getFromStore, setToStore } from './store'
 
 export interface Env {
@@ -143,6 +143,11 @@ const Worker = {
         // Clear slow state if service goes down (slow is only relevant when service is up)
         if (state.data.slowMonitors?.[monitor.id]) {
           delete state.data.slowMonitors[monitor.id]
+        }
+
+        // Clear degraded state if service goes down (degraded is only relevant when service is up)
+        if (state.data.degradedMonitors?.[monitor.id]) {
+          delete state.data.degradedMonitors[monitor.id]
         }
 
         // open new incident if not already open
@@ -382,6 +387,139 @@ const Worker = {
             }
           } catch (e) {
             console.log('Error calling latency threshold callback: ')
+            console.log(e)
+          }
+        }
+      }
+
+      // Check JSON degraded state (only when service is up and has JSON checks)
+      if (status.up && monitor.responseJsonChecks && monitor.responseJsonChecks.length > 0) {
+        // Initialize degradedMonitors if not present
+        if (!state.data.degradedMonitors) {
+          state.data.degradedMonitors = {}
+        }
+
+        const wasDegradedAt = state.data.degradedMonitors[monitor.id]
+        const isDegraded =
+          status.jsonCheckResult !== undefined &&
+          status.jsonCheckResult.degradedMessages.length > 0
+        const gracePeriod = workerConfig.notification?.gracePeriod
+
+        if (isDegraded && !wasDegradedAt) {
+          // Transition from normal to degraded - record timestamp
+          state.data.degradedMonitors[monitor.id] = currentTimeSecond
+          statusChanged = true
+
+          console.log(
+            `[${monitor.name}] JSON check degraded: ${status.jsonCheckResult!.degradedMessages.join('; ')}`
+          )
+
+          try {
+            if (gracePeriod === undefined) {
+              console.log(`No grace period set, sending degraded notification for ${monitor.name}`)
+              await formatAndNotifyDegraded(
+                monitor,
+                true,
+                status.jsonCheckResult!.degradedMessages,
+                currentTimeSecond,
+                currentTimeSecond
+              )
+
+              console.log('Calling config onJsonCheckDegraded callback...')
+              await workerConfig.callbacks?.onJsonCheckDegraded?.(
+                env,
+                monitor,
+                true,
+                status.jsonCheckResult!.degradedMessages,
+                currentTimeSecond,
+                currentTimeSecond,
+                checkLocation,
+                getMonitorGroup(monitor.id)
+              )
+            } else {
+              console.log(
+                `Grace period (${gracePeriod}m) not yet met, skipping degraded notification for ${monitor.name}`
+              )
+            }
+          } catch (e) {
+            console.log('Error calling JSON check degraded callback: ')
+            console.log(e)
+          }
+        } else if (isDegraded && wasDegradedAt) {
+          // Still degraded - check if grace period just met (within 60s window)
+          if (
+            gracePeriod !== undefined &&
+            currentTimeSecond - wasDegradedAt >= gracePeriod * 60 - 30 &&
+            currentTimeSecond - wasDegradedAt < gracePeriod * 60 + 30
+          ) {
+            console.log(
+              `[${monitor.name}] Grace period (${gracePeriod}m) met, sending degraded notification`
+            )
+
+            try {
+              await formatAndNotifyDegraded(
+                monitor,
+                true,
+                status.jsonCheckResult!.degradedMessages,
+                wasDegradedAt,
+                currentTimeSecond
+              )
+
+              console.log('Calling config onJsonCheckDegraded callback...')
+              await workerConfig.callbacks?.onJsonCheckDegraded?.(
+                env,
+                monitor,
+                true,
+                status.jsonCheckResult!.degradedMessages,
+                wasDegradedAt,
+                currentTimeSecond,
+                checkLocation,
+                getMonitorGroup(monitor.id)
+              )
+            } catch (e) {
+              console.log('Error calling JSON check degraded callback: ')
+              console.log(e)
+            }
+          }
+        } else if (!isDegraded && wasDegradedAt) {
+          // Transition from degraded to normal
+          delete state.data.degradedMonitors[monitor.id]
+          statusChanged = true
+
+          console.log(`[${monitor.name}] JSON check degraded state recovered`)
+
+          try {
+            if (
+              gracePeriod === undefined ||
+              currentTimeSecond - wasDegradedAt >= (gracePeriod + 1) * 60 - 30
+            ) {
+              console.log(`Sending degraded recovery notification for ${monitor.name}`)
+              await formatAndNotifyDegraded(
+                monitor,
+                false,
+                [],
+                wasDegradedAt,
+                currentTimeSecond
+              )
+
+              console.log('Calling config onJsonCheckDegraded callback...')
+              await workerConfig.callbacks?.onJsonCheckDegraded?.(
+                env,
+                monitor,
+                false,
+                [],
+                wasDegradedAt,
+                currentTimeSecond,
+                checkLocation,
+                getMonitorGroup(monitor.id)
+              )
+            } else {
+              console.log(
+                `Grace period (${gracePeriod}m) not met (was degraded for ${currentTimeSecond - wasDegradedAt}s), skipping recovery notification for ${monitor.name}`
+              )
+            }
+          } catch (e) {
+            console.log('Error calling JSON check degraded callback: ')
             console.log(e)
           }
         }

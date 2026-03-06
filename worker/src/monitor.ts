@@ -1,23 +1,149 @@
-import { MonitorTarget } from '../../types/config'
+import { MonitorTarget, ResponseJsonCheck } from '../../types/config'
 import { withTimeout, fetchTimeout } from './util'
+
+export type JsonCheckResult = {
+  failedMessages: string[]
+  degradedMessages: string[]
+}
+
+function resolveJsonField(obj: any, path: string): any {
+  const parts = path.split('.')
+  let current = obj
+  for (const part of parts) {
+    if (current === null || current === undefined) return undefined
+    current = current[part]
+  }
+  return current
+}
+
+function compareValues(
+  operator: ResponseJsonCheck['operator'],
+  actual: number | string | boolean,
+  threshold: number | string | boolean
+): boolean {
+  switch (operator) {
+    case 'eq':
+      return actual === threshold
+    case 'neq':
+      return actual !== threshold
+    case 'gt':
+      return (actual as number) > (threshold as number)
+    case 'lt':
+      return (actual as number) < (threshold as number)
+    case 'gte':
+      return (actual as number) >= (threshold as number)
+    case 'lte':
+      return (actual as number) <= (threshold as number)
+    default:
+      return false
+  }
+}
+
+function evaluateJsonChecks(body: string, checks: ResponseJsonCheck[]): JsonCheckResult {
+  const result: JsonCheckResult = { failedMessages: [], degradedMessages: [] }
+
+  let parsed: any
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    result.failedMessages.push('JSON check failed: response body is not valid JSON')
+    return result
+  }
+
+  for (const check of checks) {
+    const rawValue = resolveJsonField(parsed, check.field)
+
+    // Handle null/not_null operators
+    if (check.operator === 'null') {
+      const isNull = rawValue === null || rawValue === undefined
+      if (check.failed !== undefined && !isNull) {
+        result.failedMessages.push(`JSON check failed: ${check.field} is not null`)
+      } else if (check.degraded !== undefined && !isNull) {
+        result.degradedMessages.push(`JSON check degraded: ${check.field} is not null`)
+      }
+      continue
+    }
+    if (check.operator === 'not_null') {
+      const isNull = rawValue === null || rawValue === undefined
+      if (check.failed !== undefined && isNull) {
+        result.failedMessages.push(`JSON check failed: ${check.field} is null`)
+      } else if (check.degraded !== undefined && isNull) {
+        result.degradedMessages.push(`JSON check degraded: ${check.field} is null`)
+      }
+      continue
+    }
+
+    // Skip if field value is null/undefined (non null/not_null operators)
+    if (rawValue === null || rawValue === undefined) {
+      continue
+    }
+
+    let actualValue: number | string | boolean
+
+    if (check.type === 'date') {
+      // Parse the field value as a date, calculate age in minutes
+      const parsedDate = new Date(rawValue)
+      if (isNaN(parsedDate.getTime())) {
+        result.failedMessages.push(
+          `JSON check failed: ${check.field} ("${rawValue}") is not a valid date`
+        )
+        continue
+      }
+      actualValue = (Date.now() - parsedDate.getTime()) / 60000 // age in minutes
+    } else if (check.type === 'number') {
+      actualValue = Number(rawValue)
+    } else if (check.type === 'bool') {
+      actualValue = Boolean(rawValue)
+    } else {
+      actualValue = String(rawValue)
+    }
+
+    // Check failed threshold first (higher priority)
+    if (check.failed !== undefined && compareValues(check.operator, actualValue, check.failed)) {
+      const displayValue = check.type === 'date' ? `${Math.round(actualValue as number)}min` : actualValue
+      result.failedMessages.push(
+        `JSON check failed: ${check.field} (${displayValue}) ${check.operator} ${check.failed}`
+      )
+    }
+
+    // Check degraded threshold
+    if (check.degraded !== undefined && compareValues(check.operator, actualValue, check.degraded)) {
+      const displayValue = check.type === 'date' ? `${Math.round(actualValue as number)}min` : actualValue
+      result.degradedMessages.push(
+        `JSON check degraded: ${check.field} (${displayValue}) ${check.operator} ${check.degraded}`
+      )
+    }
+  }
+
+  return result
+}
+
+type HttpCheckResult = {
+  error: string | null
+  jsonCheckResult?: JsonCheckResult
+}
 
 async function httpResponseBasicCheck(
   monitor: MonitorTarget,
   code: number,
   bodyReader: () => Promise<string>
-): Promise<string | null> {
+): Promise<HttpCheckResult> {
   if (monitor.expectedCodes) {
     if (!monitor.expectedCodes.includes(code)) {
-      return `Expected codes: ${JSON.stringify(monitor.expectedCodes)}, Got: ${code}`
+      return { error: `Expected codes: ${JSON.stringify(monitor.expectedCodes)}, Got: ${code}` }
     }
   } else {
     if (code < 200 || code > 299) {
-      return `Expected codes: 2xx, Got: ${code}`
+      return { error: `Expected codes: 2xx, Got: ${code}` }
     }
   }
 
-  if (monitor.responseKeyword || monitor.responseForbiddenKeyword) {
-    // Only read response body if we have a keyword to check
+  const needsBody =
+    monitor.responseKeyword ||
+    monitor.responseForbiddenKeyword ||
+    (monitor.responseJsonChecks && monitor.responseJsonChecks.length > 0)
+
+  if (needsBody) {
     const responseBody = await bodyReader()
 
     // MUST contain responseKeyword
@@ -27,7 +153,7 @@ async function httpResponseBasicCheck(
           monitor.responseKeyword
         }, not found in response (truncated to 100 chars): ${responseBody.slice(0, 100)}`
       )
-      return "HTTP response doesn't contain the configured keyword"
+      return { error: "HTTP response doesn't contain the configured keyword" }
     }
 
     // MUST NOT contain responseForbiddenKeyword
@@ -40,16 +166,38 @@ async function httpResponseBasicCheck(
           monitor.responseForbiddenKeyword
         }, found in response (truncated to 100 chars): ${responseBody.slice(0, 100)}`
       )
-      return 'HTTP response contains the configured forbidden keyword'
+      return { error: 'HTTP response contains the configured forbidden keyword' }
+    }
+
+    // Evaluate JSON checks
+    if (monitor.responseJsonChecks && monitor.responseJsonChecks.length > 0) {
+      const jsonCheckResult = evaluateJsonChecks(responseBody, monitor.responseJsonChecks)
+
+      // Failed takes precedence — if any check crosses failed threshold, return error
+      if (jsonCheckResult.failedMessages.length > 0) {
+        return { error: jsonCheckResult.failedMessages.join('; '), jsonCheckResult }
+      }
+
+      // Return degraded info even when no failure (monitor stays up)
+      if (jsonCheckResult.degradedMessages.length > 0) {
+        return { error: null, jsonCheckResult }
+      }
     }
   }
 
-  return null
+  return { error: null }
+}
+
+export type MonitorStatus = {
+  ping: number
+  up: boolean
+  err: string
+  jsonCheckResult?: JsonCheckResult
 }
 
 export async function getStatusWithGlobalPing(
   monitor: MonitorTarget
-): Promise<{ location: string; status: { ping: number; up: boolean; err: string } }> {
+): Promise<{ location: string; status: MonitorStatus }> {
   // TODO: should throw when there's error with globalping API
   try {
     if (monitor.checkProxy === undefined) {
@@ -202,9 +350,9 @@ export async function getStatusWithGlobalPing(
       const code = measurementResult.results[0].result.statusCode
       const body = measurementResult.results[0].result.rawBody
 
-      let err = await httpResponseBasicCheck(monitor, code, () => body)
-      if (err !== null) {
-        console.log(`${monitor.name} didn't pass response check: ${err}`)
+      let checkResult = await httpResponseBasicCheck(monitor, code, () => body)
+      if (checkResult.error !== null) {
+        console.log(`${monitor.name} didn't pass response check: ${checkResult.error}`)
       }
 
       if (
@@ -214,15 +362,16 @@ export async function getStatusWithGlobalPing(
         console.log(
           `${monitor.name} TLS certificate not trusted: ${measurementResult.results[0].result.tls.error}`
         )
-        err = 'TLS certificate not trusted: ' + measurementResult.results[0].result.tls.error
+        checkResult = { error: 'TLS certificate not trusted: ' + measurementResult.results[0].result.tls.error }
       }
 
       return {
         location: country + '/' + city,
         status: {
           ping: time,
-          up: err === null,
-          err: err ?? '',
+          up: checkResult.error === null,
+          err: checkResult.error ?? '',
+          jsonCheckResult: checkResult.jsonCheckResult,
         },
       }
     }
@@ -241,8 +390,8 @@ export async function getStatusWithGlobalPing(
 
 export async function getStatus(
   monitor: MonitorTarget
-): Promise<{ ping: number; up: boolean; err: string }> {
-  let status = {
+): Promise<MonitorStatus> {
+  let status: MonitorStatus = {
     ping: 0,
     up: false,
     err: 'Unknown',
@@ -299,7 +448,7 @@ export async function getStatus(
       console.log(`${monitor.name} responded with ${response.status}`)
       status.ping = Date.now() - startTime
 
-      const err = await httpResponseBasicCheck(
+      const checkResult = await httpResponseBasicCheck(
         monitor,
         response.status,
         response.text.bind(response)
@@ -308,11 +457,12 @@ export async function getStatus(
         await response.body?.cancel()
       } catch (e) {} // Always try to cancel body, see issue #166
 
-      if (err !== null) {
-        console.log(`${monitor.name} didn't pass response check: ${err}`)
+      if (checkResult.error !== null) {
+        console.log(`${monitor.name} didn't pass response check: ${checkResult.error}`)
       }
-      status.up = err === null
-      status.err = err ?? ''
+      status.up = checkResult.error === null
+      status.err = checkResult.error ?? ''
+      status.jsonCheckResult = checkResult.jsonCheckResult
     } catch (e: any) {
       console.log(`${monitor.name} errored with ${e.name}: ${e.message}`)
       if (e.name === 'AbortError') {

@@ -19,6 +19,7 @@ import type {
   TimingMetrics,
   CheckResultItem,
   LatencyHistoryItem,
+  ResponseJsonCheck,
 } from '../../types/config'
 
 const dnsLookup = promisify(dns.lookup)
@@ -37,11 +38,128 @@ const docClient = DynamoDBDocumentClient.from(dynamoClient)
 const CHECK_TTL_HOURS = 12
 const LATENCY_TTL_HOURS = 12
 
+interface JsonCheckResult {
+  failedMessages: string[]
+  degradedMessages: string[]
+}
+
 interface CheckResult {
   status: 'up' | 'down'
   latency: number
   timing: TimingMetrics
   error?: string
+  jsonDegradedMessages?: string[]
+}
+
+function resolveJsonField(obj: any, path: string): any {
+  const parts = path.split('.')
+  let current = obj
+  for (const part of parts) {
+    if (current === null || current === undefined) return undefined
+    current = current[part]
+  }
+  return current
+}
+
+function compareValues(
+  operator: ResponseJsonCheck['operator'],
+  actual: number | string | boolean,
+  threshold: number | string | boolean
+): boolean {
+  switch (operator) {
+    case 'eq':
+      return actual === threshold
+    case 'neq':
+      return actual !== threshold
+    case 'gt':
+      return (actual as number) > (threshold as number)
+    case 'lt':
+      return (actual as number) < (threshold as number)
+    case 'gte':
+      return (actual as number) >= (threshold as number)
+    case 'lte':
+      return (actual as number) <= (threshold as number)
+    default:
+      return false
+  }
+}
+
+function evaluateJsonChecks(body: string, checks: ResponseJsonCheck[]): JsonCheckResult {
+  const result: JsonCheckResult = { failedMessages: [], degradedMessages: [] }
+
+  let parsed: any
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    result.failedMessages.push('JSON check failed: response body is not valid JSON')
+    return result
+  }
+
+  for (const check of checks) {
+    const rawValue = resolveJsonField(parsed, check.field)
+
+    // Handle null/not_null operators
+    if (check.operator === 'null') {
+      const isNull = rawValue === null || rawValue === undefined
+      if (check.failed !== undefined && !isNull) {
+        result.failedMessages.push(`JSON check failed: ${check.field} is not null`)
+      } else if (check.degraded !== undefined && !isNull) {
+        result.degradedMessages.push(`JSON check degraded: ${check.field} is not null`)
+      }
+      continue
+    }
+    if (check.operator === 'not_null') {
+      const isNull = rawValue === null || rawValue === undefined
+      if (check.failed !== undefined && isNull) {
+        result.failedMessages.push(`JSON check failed: ${check.field} is null`)
+      } else if (check.degraded !== undefined && isNull) {
+        result.degradedMessages.push(`JSON check degraded: ${check.field} is null`)
+      }
+      continue
+    }
+
+    // Skip if field value is null/undefined (non null/not_null operators)
+    if (rawValue === null || rawValue === undefined) {
+      continue
+    }
+
+    let actualValue: number | string | boolean
+
+    if (check.type === 'date') {
+      const parsedDate = new Date(rawValue)
+      if (isNaN(parsedDate.getTime())) {
+        result.failedMessages.push(
+          `JSON check failed: ${check.field} ("${rawValue}") is not a valid date`
+        )
+        continue
+      }
+      actualValue = (Date.now() - parsedDate.getTime()) / 60000 // age in minutes
+    } else if (check.type === 'number') {
+      actualValue = Number(rawValue)
+    } else if (check.type === 'bool') {
+      actualValue = Boolean(rawValue)
+    } else {
+      actualValue = String(rawValue)
+    }
+
+    // Check failed threshold first (higher priority)
+    if (check.failed !== undefined && compareValues(check.operator, actualValue, check.failed)) {
+      const displayValue = check.type === 'date' ? `${Math.round(actualValue as number)}min` : actualValue
+      result.failedMessages.push(
+        `JSON check failed: ${check.field} (${displayValue}) ${check.operator} ${check.failed}`
+      )
+    }
+
+    // Check degraded threshold
+    if (check.degraded !== undefined && compareValues(check.operator, actualValue, check.degraded)) {
+      const displayValue = check.type === 'date' ? `${Math.round(actualValue as number)}min` : actualValue
+      result.degradedMessages.push(
+        `JSON check degraded: ${check.field} (${displayValue}) ${check.operator} ${check.degraded}`
+      )
+    }
+  }
+
+  return result
 }
 
 /**
@@ -176,6 +294,35 @@ async function checkHttp(monitor: MonitorTarget): Promise<CheckResult> {
         latency: timing.total,
         timing,
         error: `Response contains forbidden keyword: ${monitor.responseForbiddenKeyword}`,
+      }
+    }
+
+    // Evaluate JSON response body checks
+    if (monitor.responseJsonChecks && monitor.responseJsonChecks.length > 0) {
+      const jsonCheckResult = evaluateJsonChecks(body, monitor.responseJsonChecks)
+
+      // Failed takes precedence — marks monitor as down
+      if (jsonCheckResult.failedMessages.length > 0) {
+        return {
+          status: 'down',
+          latency: timing.total,
+          timing,
+          error: jsonCheckResult.failedMessages.join('; '),
+          jsonDegradedMessages:
+            jsonCheckResult.degradedMessages.length > 0
+              ? jsonCheckResult.degradedMessages
+              : undefined,
+        }
+      }
+
+      // Degraded — monitor stays up but carries degraded messages
+      if (jsonCheckResult.degradedMessages.length > 0) {
+        return {
+          status: 'up',
+          latency: timing.total,
+          timing,
+          jsonDegradedMessages: jsonCheckResult.degradedMessages,
+        }
       }
     }
 
@@ -329,6 +476,7 @@ async function writeCheckResult(
     latency: result.latency,
     timing: result.timing,
     error: result.error,
+    jsonDegradedMessages: result.jsonDegradedMessages,
     timestamp,
     ttl,
   }

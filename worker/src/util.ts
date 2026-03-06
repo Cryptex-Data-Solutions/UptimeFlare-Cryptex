@@ -109,6 +109,35 @@ function formatLatencyThresholdNotification(
   }
 }
 
+function formatJsonCheckDegradedNotification(
+  monitor: any,
+  isDegraded: boolean,
+  failedChecks: string[],
+  timeDegradedStart: number,
+  timeNow: number,
+  timeZone: string
+) {
+  const dateFormatter = new Intl.DateTimeFormat('en-US', {
+    month: 'numeric',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: timeZone,
+  })
+
+  const group = getMonitorGroup(monitor.id)
+  const groupPrefix = group ? `[${group}] ` : ''
+  const timeNowFormatted = dateFormatter.format(new Date(timeNow * 1000))
+
+  if (isDegraded) {
+    return `⚠️ ${groupPrefix}${monitor.name} is degraded! \n${failedChecks.join('\n')} \nat ${timeNowFormatted}`
+  } else {
+    const degradedDuration = Math.round((timeNow - timeDegradedStart) / 60)
+    return `✅ ${groupPrefix}${monitor.name} is no longer degraded! \nRecovered after ${degradedDuration} minutes.`
+  }
+}
+
 function isMonitorInMaintenance(monitorId: string, timeNow: number): boolean {
   const maintenanceList = maintenances
     .filter(
@@ -275,6 +304,42 @@ const formatAndNotifyLatency = async (
   }
 }
 
+// Auxiliary function to format JSON check degraded notification and send it via webhook
+const formatAndNotifyDegraded = async (
+  monitor: MonitorTarget,
+  isDegraded: boolean,
+  failedChecks: string[],
+  timeDegradedStart: number,
+  timeNow: number
+) => {
+  // Skip notification if monitor is in the skip list
+  const skipList = workerConfig.notification?.skipNotificationIds
+  if (skipList && skipList.includes(monitor.id)) {
+    console.log(`Skipping degraded notification for ${monitor.name} (${monitor.id} in skipNotificationIds)`)
+    return
+  }
+
+  // Skip notification if monitor is in maintenance
+  if (isMonitorInMaintenance(monitor.id, timeNow)) {
+    console.log(`Skipping degraded notification for ${monitor.name} (in maintenance)`)
+    return
+  }
+
+  if (workerConfig.notification?.webhook) {
+    const notification = formatJsonCheckDegradedNotification(
+      monitor,
+      isDegraded,
+      failedChecks,
+      timeDegradedStart,
+      timeNow,
+      workerConfig.notification?.timeZone ?? 'Etc/GMT'
+    )
+    await webhookNotify(workerConfig.notification.webhook, notification)
+  } else {
+    console.log(`Webhook not set, skipping degraded notification for ${monitor.name}`)
+  }
+}
+
 export {
   getMonitorGroup,
   getWorkerLocation,
@@ -285,4 +350,6 @@ export {
   formatAndNotify,
   formatLatencyThresholdNotification,
   formatAndNotifyLatency,
+  formatJsonCheckDegradedNotification,
+  formatAndNotifyDegraded,
 }

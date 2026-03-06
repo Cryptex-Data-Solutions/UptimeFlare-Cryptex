@@ -27,6 +27,9 @@ export interface MonitorTarget {
   // Latency threshold for slow notifications (ms)
   latencyThreshold?: number
 
+  // JSON response body checks with degraded/failed severity levels
+  responseJsonChecks?: ResponseJsonCheck[]
+
   // Multi-region configuration
   regions: AWSRegion[] // Regions to check from
   primaryRegion: AWSRegion // Primary region for display (auto-added to regions if missing)
@@ -49,6 +52,14 @@ export interface MonitorTarget {
 
   // Monitor group for display
   group?: string
+}
+
+export interface ResponseJsonCheck {
+  field: string // dot-notation path, e.g. "data.status" or "pending_count"
+  type: 'number' | 'date' | 'string' | 'bool'
+  operator: 'eq' | 'neq' | 'gt' | 'lt' | 'gte' | 'lte' | 'null' | 'not_null'
+  degraded?: number | string | boolean // threshold for degraded (warning)
+  failed?: number | string | boolean // threshold for failed (down)
 }
 
 export type AWSRegion =
@@ -173,6 +184,16 @@ export interface CallbackConfig {
     timingBreakdown: TimingMetrics,
     group?: string
   ) => Promise<void>
+
+  onJsonCheckDegraded?: (
+    monitor: MonitorTarget,
+    isDegraded: boolean,
+    failedChecks: string[],
+    timeDegradedStart: number,
+    timeNow: number,
+    regionStatuses: Record<AWSRegion, RegionCheckResult>,
+    group?: string
+  ) => Promise<void>
 }
 
 export interface MaintenanceConfig {
@@ -213,6 +234,7 @@ export interface CheckResultItem {
   latency: number
   timing: TimingMetrics
   error?: string
+  jsonDegradedMessages?: string[] // degraded-level JSON check messages (monitor stays up)
   timestamp: number
   ttl: number // Unix timestamp for auto-deletion
 }
@@ -228,8 +250,10 @@ export interface MonitorStateItem {
   lastCheck: number
   downSince?: number
   slowSince?: number
+  degradedJsonSince?: number
   lastNotifiedDown?: number
   lastNotifiedSlow?: number
+  lastNotifiedDegraded?: number
 }
 
 export interface GlobalStateItem {

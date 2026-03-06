@@ -52,6 +52,7 @@ interface AggregatedResult {
   regionsDown: number
   majorityStatus: 'up' | 'down'
   error?: string
+  jsonDegradedMessages?: string[] // degraded JSON check messages from primary region
 }
 
 /**
@@ -222,6 +223,13 @@ function aggregateResults(
     error = downRegions.join('; ')
   }
 
+  // Collect JSON degraded messages from primary region check result
+  const primaryCheck = checkResults.find((r) => r.region === monitor.primaryRegion)
+  const jsonDegradedMessages =
+    primaryCheck?.jsonDegradedMessages && primaryCheck.jsonDegradedMessages.length > 0
+      ? primaryCheck.jsonDegradedMessages
+      : undefined
+
   return {
     monitorId: monitor.id,
     status,
@@ -233,6 +241,7 @@ function aggregateResults(
     regionsDown,
     majorityStatus,
     error,
+    jsonDegradedMessages,
   }
 }
 
@@ -268,6 +277,19 @@ async function updateMonitorState(
     slowSince = undefined
   }
 
+  // Track JSON check degraded state (only when service is up)
+  let degradedJsonSince = previousState?.degradedJsonSince
+  const isJsonDegraded =
+    aggregated.status !== 'down' &&
+    aggregated.jsonDegradedMessages !== undefined &&
+    aggregated.jsonDegradedMessages.length > 0
+
+  if (isJsonDegraded && !degradedJsonSince) {
+    degradedJsonSince = timestamp
+  } else if (!isJsonDegraded || aggregated.status === 'down') {
+    degradedJsonSince = undefined
+  }
+
   const newState: MonitorStateItem = {
     pk: `STATE#${monitor.id}`,
     sk: 'CURRENT',
@@ -284,8 +306,10 @@ async function updateMonitorState(
     lastCheck: timestamp,
     downSince,
     slowSince,
-    lastNotifiedDown: previousState?.lastNotifiedDown,
-    lastNotifiedSlow: previousState?.lastNotifiedSlow,
+    degradedJsonSince,
+    lastNotifiedDown: downSince ? previousState?.lastNotifiedDown : undefined,
+    lastNotifiedSlow: slowSince ? previousState?.lastNotifiedSlow : undefined,
+    lastNotifiedDegraded: degradedJsonSince ? previousState?.lastNotifiedDegraded : undefined,
   }
 
   await docClient.send(
@@ -481,6 +505,29 @@ function formatSpikeMessage(
   else if (timing.ttfb > timing.total * 0.7) spikeCause = 'server response (TTFB)'
 
   return `📈 ${groupPrefix}${monitor.name} latency spike detected!\nCurrent: ${currentLatency}ms (${spikePercent.toFixed(0)}% above baseline of ${baselineLatency}ms)\nLikely cause: ${spikeCause}\nTiming: DNS=${timing.dnsLookup}ms, TLS=${timing.tlsHandshake}ms, TTFB=${timing.ttfb}ms\nDetected at ${timeStr}`
+}
+
+/**
+ * Format JSON check degraded notification message
+ */
+function formatDegradedMessage(
+  monitor: MonitorTarget,
+  isDegraded: boolean,
+  failedChecks: string[],
+  degradedSince: number | undefined,
+  timestamp: number
+): string {
+  const timeStr = new Date(timestamp).toLocaleString('en-US', { timeZone: TIMEZONE })
+  const groupPrefix = monitor.group ? `[${monitor.group}] ` : ''
+
+  if (isDegraded) {
+    return `⚠️ ${groupPrefix}${monitor.name} is degraded!\n${failedChecks.join('\n')}\nat ${timeStr}`
+  } else if (degradedSince) {
+    const degradedDuration = Math.round((timestamp - degradedSince) / 60000)
+    return `✅ ${groupPrefix}${monitor.name} is no longer degraded!\nRecovered after ${degradedDuration} minutes.`
+  }
+
+  return ''
 }
 
 /**
@@ -706,6 +753,72 @@ export async function handler(event: unknown): Promise<{ statusCode: number; bod
             timestamp
           )
           notifications.push(message)
+        }
+      }
+
+      // Handle JSON check degraded notifications
+      if (monitor.responseJsonChecks && monitor.responseJsonChecks.length > 0 && notificationConfig) {
+        const skipNotify = notificationConfig.skipNotificationIds?.includes(monitor.id)
+
+        if (!skipNotify) {
+          const gracePeriod = (notificationConfig.gracePeriod || 0) * 60 * 1000
+          const wasDegradedBefore = previousState?.degradedJsonSince !== undefined
+          const isDegradedNow = newState.degradedJsonSince !== undefined
+
+          if (isDegradedNow && !wasDegradedBefore) {
+            // Just became degraded - send immediately if no grace period
+            if (gracePeriod === 0) {
+              const message = formatDegradedMessage(
+                monitor,
+                true,
+                aggregated.jsonDegradedMessages || [],
+                newState.degradedJsonSince,
+                timestamp
+              )
+              notifications.push(message)
+
+              await docClient.send(
+                new UpdateCommand({
+                  TableName: TABLE_NAME,
+                  Key: { pk: newState.pk, sk: newState.sk },
+                  UpdateExpression: 'SET lastNotifiedDegraded = :t',
+                  ExpressionAttributeValues: { ':t': timestamp },
+                })
+              )
+            }
+          } else if (isDegradedNow && wasDegradedBefore) {
+            // Still degraded - check grace period
+            const degradedDuration = timestamp - (newState.degradedJsonSince || timestamp)
+            if (degradedDuration >= gracePeriod && !previousState?.lastNotifiedDegraded) {
+              const message = formatDegradedMessage(
+                monitor,
+                true,
+                aggregated.jsonDegradedMessages || [],
+                newState.degradedJsonSince,
+                timestamp
+              )
+              notifications.push(message)
+
+              await docClient.send(
+                new UpdateCommand({
+                  TableName: TABLE_NAME,
+                  Key: { pk: newState.pk, sk: newState.sk },
+                  UpdateExpression: 'SET lastNotifiedDegraded = :t',
+                  ExpressionAttributeValues: { ':t': timestamp },
+                })
+              )
+            }
+          } else if (!isDegradedNow && wasDegradedBefore && previousState?.lastNotifiedDegraded) {
+            // Recovered from degraded
+            const message = formatDegradedMessage(
+              monitor,
+              false,
+              [],
+              previousState.degradedJsonSince,
+              timestamp
+            )
+            notifications.push(message)
+          }
         }
       }
 
