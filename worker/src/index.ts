@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { MonitorTarget } from '../../types/config'
 import { workerConfig } from '../../uptime.config'
-import { getStatus, getStatusWithGlobalPing } from './monitor'
+import { getStatus, getStatusWithGlobalPing, MonitorStatus } from './monitor'
 import { formatAndNotify, formatAndNotifyDegraded, formatAndNotifyLatency, getMonitorGroup, getWorkerLocation } from './util'
 import { CompactedMonitorStateWrapper, getFromStore, setToStore } from './store'
 
@@ -31,7 +31,7 @@ const Worker = {
 
       let monitorStatusChanged = false
       let checkLocation = workerLocation
-      let status
+      let status: MonitorStatus | undefined
 
       if (monitor.checkProxy) {
         // Initiate a check using proxy (Geo-specific monitoring)

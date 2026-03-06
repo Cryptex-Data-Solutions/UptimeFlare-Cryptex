@@ -19,5 +19,5 @@
     "types": ["@cloudflare/workers-types"]
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx"],
-  "exclude": ["node_modules", "worker/**/*.ts"]
+  "exclude": ["node_modules", "worker/**/*.ts", "aws/**/*.ts", "open-next.config.ts", "pages/index.aws.tsx"]
 }

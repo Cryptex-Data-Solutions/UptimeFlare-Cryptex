@@ -75,7 +75,7 @@ async function fetchFromAWS(
   }
 
   const statusData = await statusRes.json()
-  const configData = configRes.ok ? await configRes.json() : { monitors: [], maintenances: [] }
+  const configData: { monitors?: MonitorInfo[]; maintenances?: MaintenanceInfo[] } = configRes.ok ? await configRes.json() : { monitors: [], maintenances: [] }
 
   // Filter monitors based on site config
   let monitors: MonitorInfo[] = configData.monitors || []
