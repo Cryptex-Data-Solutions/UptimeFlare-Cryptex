@@ -33,7 +33,7 @@
     "react-i18next": "^16.5.0"
   },
   "devDependencies": {
-    "@cloudflare/next-on-pages": "^1.13.12",
+    "@cloudflare/next-on-pages": "1.13.15",
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",
