@@ -178,13 +178,17 @@ function aggregateResults(
     total: 0,
   }
 
-  // Process each region's result
+  // Process each region's result and capture primary region's degraded messages
+  let jsonDegradedMessages: string[] | undefined
   for (const result of checkResults) {
     regionStatuses[result.region] = {
       status: result.status,
       latency: result.latency,
       timing: result.timing || emptyTiming,
       error: result.error,
+    }
+    if (result.region === monitor.primaryRegion && result.jsonDegradedMessages && result.jsonDegradedMessages.length > 0) {
+      jsonDegradedMessages = result.jsonDegradedMessages
     }
   }
 
@@ -222,13 +226,6 @@ function aggregateResults(
       .map(([r, s]) => `${r}: ${s.error || 'unknown'}`)
     error = downRegions.join('; ')
   }
-
-  // Collect JSON degraded messages from primary region check result
-  const primaryCheck = checkResults.find((r) => r.region === monitor.primaryRegion)
-  const jsonDegradedMessages =
-    primaryCheck?.jsonDegradedMessages && primaryCheck.jsonDegradedMessages.length > 0
-      ? primaryCheck.jsonDegradedMessages
-      : undefined
 
   return {
     monitorId: monitor.id,

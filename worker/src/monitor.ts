@@ -54,21 +54,16 @@ function evaluateJsonChecks(body: string, checks: ResponseJsonCheck[]): JsonChec
     const rawValue = resolveJsonField(parsed, check.field)
 
     // Handle null/not_null operators
-    if (check.operator === 'null') {
+    if (check.operator === 'null' || check.operator === 'not_null') {
       const isNull = rawValue === null || rawValue === undefined
-      if (check.failed !== undefined && !isNull) {
-        result.failedMessages.push(`JSON check failed: ${check.field} is not null`)
-      } else if (check.degraded !== undefined && !isNull) {
-        result.degradedMessages.push(`JSON check degraded: ${check.field} is not null`)
-      }
-      continue
-    }
-    if (check.operator === 'not_null') {
-      const isNull = rawValue === null || rawValue === undefined
-      if (check.failed !== undefined && isNull) {
-        result.failedMessages.push(`JSON check failed: ${check.field} is null`)
-      } else if (check.degraded !== undefined && isNull) {
-        result.degradedMessages.push(`JSON check degraded: ${check.field} is null`)
+      const checkFails = check.operator === 'null' ? !isNull : isNull
+      const desc = check.operator === 'null' ? 'is not null' : 'is null'
+      if (checkFails) {
+        if (check.failed !== undefined) {
+          result.failedMessages.push(`JSON check failed: ${check.field} ${desc}`)
+        } else if (check.degraded !== undefined) {
+          result.degradedMessages.push(`JSON check degraded: ${check.field} ${desc}`)
+        }
       }
       continue
     }
