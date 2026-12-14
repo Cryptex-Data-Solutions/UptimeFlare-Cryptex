@@ -2,7 +2,8 @@
 # Multi-region Lambda monitoring with DynamoDB and API Gateway
 
 terraform {
-  required_version = ">= 1.6.0"
+  # Upper bound per HashiCorp advisory HCSEC-2026-64.
+  required_version = ">= 1.6.0, <= 1.17.3"
 
   required_providers {
     aws = {
