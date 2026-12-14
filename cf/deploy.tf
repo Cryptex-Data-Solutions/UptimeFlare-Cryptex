@@ -1,4 +1,7 @@
 terraform {
+  # Upper bound per HashiCorp advisory HCSEC-2026-64.
+  required_version = "<= 1.17.3"
+
   required_providers {
     cloudflare = {
       source  = "cloudflare/cloudflare"
